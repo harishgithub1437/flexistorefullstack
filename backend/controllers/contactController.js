@@ -7,13 +7,18 @@ const sendEmail = async (formData) => {
   try {
     const transporter = nodemailer.createTransport({
       host: process.env.BREVO_SMTP_HOST,
-      port: process.env.BREVO_SMTP_PORT,
-      secure: process.env.BREVO_SMTP_SECURE === 'true',
+      port: Number(process.env.BREVO_SMTP_PORT),
+      secure: false,
+      requireTLS: true,
       auth: {
         user: process.env.BREVO_SMTP_USER,
         pass: process.env.BREVO_SMTP_PASS,
       },
+      tls: { rejectUnauthorized: false }
     });
+
+    await transporter.verify();
+    console.log("📧 SMTP connected successfully");
 
     const html = `
       <html>
@@ -98,27 +103,18 @@ const buildTelecrmFields = (formData, cleanPhone) => {
 
 const sendToTeleCRM = async (formData) => {
   try {
-    // Validate required fields
     if (!formData.full_name || !formData.email || !formData.phone_number) {
       throw new Error('Missing required fields for TeleCRM');
     }
 
-    // Clean and format phone number
     const cleanPhone = formData.phone_number.replace(/\D/g, '');
-    if (cleanPhone.length < 10) {
-      throw new Error('Invalid phone number');
-    }
+    if (cleanPhone.length < 10) throw new Error('Invalid phone number');
 
     const endpoint = resolveTelecrmUrl();
 
     const payload = {
       fields: buildTelecrmFields(formData, cleanPhone),
-      actions: [
-        {
-          type: 'SYSTEM_NOTE',
-          text: 'FlexiStore'
-        }
-      ]
+      actions: [{ type: 'SYSTEM_NOTE', text: 'FlexiStore' }]
     };
 
     console.log('📤 Sending to TeleCRM:', { url: endpoint, payload });
@@ -128,54 +124,24 @@ const sendToTeleCRM = async (formData) => {
       url: endpoint,
       data: payload,
       headers: {
-        'Content-Type': 'application/json',
-        'Accept': 'application/json',
         'Authorization': `Bearer ${process.env.TELECRM_API_KEY}`,
-        'Cache-Control': 'no-cache'
+        'Content-Type': 'application/json'
       },
-      timeout: 15000,
-      validateStatus(status) {
-        return status >= 200 && status < 300;
-      }
+      timeout: 15000
     });
 
-    console.log('✅ TeleCRM success:', {
-      status: response.status,
-      statusText: response.statusText,
-      data: response.data
-    });
-
+    console.log('✅ TeleCRM success:', response.data);
     return response.data;
+
   } catch (err) {
-    const errorInfo = {
-      message: err.message,
-      status: err.response?.status,
-      statusText: err.response?.statusText,
-      data: err.response?.data,
-      config: {
-        url: err.config?.url,
-        method: err.config?.method,
-        headers: {
-          ...err.config?.headers,
-          'Authorization': 'Bearer [REDACTED]' // Hide sensitive info
-        }
-      }
-    };
-    
-    console.error('❌ TeleCRM failed:', JSON.stringify(errorInfo, null, 2));
-    
-    // Throw a more descriptive error
-    const error = new Error('Failed to submit to TeleCRM');
-    error.originalError = err;
-    error.responseData = err.response?.data;
-    throw error;
+    console.error('❌ TeleCRM failed:', err.message);
+    throw new Error('Failed to submit to TeleCRM');
   }
 };
 
 /* --------------------------- MAIN CONTROLLER --------------------------- */
 export const submitContactForm = async (req, res) => {
   try {
-    // Validate request
     const errors = validationResult(req);
     if (!errors.isEmpty()) {
       return res.status(400).json({
@@ -196,58 +162,14 @@ export const submitContactForm = async (req, res) => {
 
     console.log('📥 Form data processed:', JSON.stringify(formData, null, 2));
 
-    // Send email
-    try {
-      await sendEmail(formData);
-      console.log('✅ Email notification sent successfully');
-    } catch (emailError) {
-      console.error('⚠️ Email sending failed (non-critical):', emailError.message);
-    }
+    try { await sendEmail(formData); } catch { console.log('⚠️ Email failed'); }
+    try { await sendToTeleCRM(formData); } catch { console.log('⚠️ TeleCRM failed'); }
 
-    // Send to TeleCRM
-    let telecrmResponse = null;
-    if (process.env.TELECRM_API_KEY && process.env.TELECRM_ENTERPRISE_ID) {
-      try {
-        telecrmResponse = await sendToTeleCRM(formData);
-        console.log('✅ TeleCRM submission successful');
-      } catch (telecrmError) {
-        console.error('⚠️ TeleCRM submission failed (non-critical):', telecrmError.message);
-      }
-    } else {
-      console.log('ℹ️ TeleCRM integration not configured');
-    }
-
-    res.status(200).json({
-      success: true,
-      message: 'Thank you! Your message has been sent successfully.',
-      telecrm: telecrmResponse ? 'Processed' : 'Skipped or failed'
-    });
+    res.status(200).json({ success: true, message: 'Thank you! Your message has been sent successfully.' });
 
   } catch (error) {
-    console.error('❌ Form submission error:', {
-      message: error.message,
-      stack: error.stack,
-      ...(error.response && {
-        status: error.response.status,
-        data: error.response.data
-      })
-    });
-
-    let errorMessage = 'An error occurred while processing your request.';
-    let statusCode = 500;
-
-    if (error.response) {
-      statusCode = error.response.status || 500;
-      if (statusCode === 400) errorMessage = 'Invalid request data.';
-      else if (statusCode === 401) errorMessage = 'Authentication failed.';
-      else if (statusCode === 404) errorMessage = 'Requested resource not found.';
-    }
-
-    res.status(statusCode).json({
-      success: false,
-      message: errorMessage,
-      ...(process.env.NODE_ENV === 'development' && { error: error.message })
-    });
+    console.error('❌ Form submission error:', error.message);
+    res.status(500).json({ success: false, message: 'Server error. Please try again later.' });
   }
 };
 
@@ -256,52 +178,19 @@ export const submitQuickContact = async (req, res) => {
   try {
     const formData = {
       ...req.body,
-      // Add source to identify it's from quick contact
       source: 'Quick Contact Form',
-      // Add a default message for quick contact
       message: `Quick contact form submission - ${req.body.full_name} is interested in ${req.body.type || 'your services'}`
     };
 
-    console.log('📥 Quick contact form data:', JSON.stringify(formData, null, 2));
+    console.log('📥 Quick contact form data:', formData);
 
-    // Send email notification
-    try {
-      await sendEmail(formData);
-      console.log('✅ Quick contact email sent successfully');
-    } catch (emailError) {
-      console.error('⚠️ Quick contact email sending failed (non-critical):', emailError.message);
-    }
+    try { await sendEmail(formData); } catch {}
+    try { await sendToTeleCRM(formData); } catch {}
 
-    // Send to TeleCRM if configured
-    if (process.env.TELECRM_API_KEY && process.env.TELECRM_ENTERPRISE_ID) {
-      try {
-        await sendToTeleCRM(formData);
-        console.log('✅ Quick contact sent to TeleCRM');
-      } catch (telecrmError) {
-        console.error('⚠️ Quick contact TeleCRM submission failed (non-critical):', telecrmError.message);
-      }
-    }
-
-    res.status(200).json({
-      success: true,
-      message: 'Thank you! We will contact you shortly.'
-    });
+    res.status(200).json({ success: true, message: 'Thank you! We will contact you shortly.' });
 
   } catch (error) {
-    console.error('❌ Quick contact submission error:', {
-      message: error.message,
-      stack: error.stack,
-      ...(error.response && {
-        status: error.response.status,
-        data: error.response.data
-      })
-    });
-
-    const statusCode = error.response?.status || 500;
-    res.status(statusCode).json({
-      success: false,
-      message: 'Something went wrong. Please try again later.'
-    });
+    res.status(500).json({ success: false, message: 'Something went wrong. Please try again later.' });
   }
 };
 
